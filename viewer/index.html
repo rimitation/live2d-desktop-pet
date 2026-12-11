@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Live2D-style Desktop Pet Viewer</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden;
+    background: radial-gradient(ellipse at 50% 35%, #3a3f55 0%, #232635 70%, #191b26 100%); }
+  #stage { display:block; width:100%; height:100%; }
+  #soundhint { position:fixed; right:18px; top:14px; padding:6px 14px; border-radius:10px;
+    background:rgba(20,22,34,.72); color:#f2f0ea; font:14px "Yu Gothic UI", sans-serif; }
+  #caption { position:fixed; left:50%; bottom:28px; transform:translateX(-50%);
+    max-width:80%; padding:10px 22px; border-radius:14px;
+    background:rgba(20,22,34,.72); color:#f2f0ea; font:20px/1.5 "Yu Gothic UI", sans-serif;
+    text-align:center; opacity:0; transition:opacity .3s; pointer-events:none; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="soundhint">クリックで音声ON</div>
+<div id="caption"></div>
+<script>
+// Canvas size and patch positions come from layers/meta.json,
+// written by build_v6.py. Defaults below are placeholders until it loads.
+let META = { canvas:[1000,1000], eye_pos:[0,0],
+             mouth_small_pos:[0,0], mouth_open_pos:[0,0] };
+fetch('layers/meta.json').then(r => r.json()).then(m => { META = m; })
+  .catch(() => console.warn('layers/meta.json not found; run build_v6.py'));
+const imgs = {};
+for (const name of ['character','patch_eyes_closed','patch_mouth_small','patch_mouth_open']) {
+  const im = new Image(); im.src = 'layers/' + name + '.png'; imgs[name] = im;
+}
+if (new URLSearchParams(location.search).get('pet')) {
+  document.body.style.background = 'transparent';
+  document.documentElement.style.background = 'transparent';
+  document.body.style.webkitAppRegion = 'drag';
+  document.getElementById('caption').style.display = 'none';
+  document.getElementById('soundhint').style.display = 'none';
+  // audio allowed without gesture in the pet app
+  addEventListener('load', () => document.body.click());
+  addEventListener('wheel', e => {
+    fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resizeBy: e.deltaY < 0 ? 24 : -24 }) });
+  });
+  addEventListener('dblclick', () => {
+    fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toggleClickThrough: true }) });
+  });
+}
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const caption = document.getElementById('caption');
+let W=0, H=0;
+function resize(){ W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+let state = { mouthOpen:0, tilt:0, bounce:0, caption:'', captionUntil:0, speakId:0 };
+let lastBounce = 0, nod = 0, nodVel = 0, lastSpeakId = 0;
+
+// voice playback with amplitude lip-sync
+let audioCtx = null, analyser = null, voiceLevel = 0, speaking = false;
+const soundhint = document.getElementById('soundhint');
+addEventListener('click', () => {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    analyser = audioCtx.createAnalyser(); analyser.fftSize = 512;
+    analyser.connect(audioCtx.destination);
+  }
+  audioCtx.resume();
+  soundhint.style.display = 'none';
+});
+async function playVoice(id){
+  if (!audioCtx) return;
+  try {
+    const r = await fetch('voice.wav?id=' + id);
+    const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+    const srcNode = audioCtx.createBufferSource();
+    srcNode.buffer = buf; srcNode.connect(analyser);
+    speaking = true;
+    srcNode.onended = () => { speaking = false; voiceLevel = 0; };
+    srcNode.start();
+  } catch(e) { speaking = false; }
+}
+const levelBuf = new Uint8Array(256);
+function updateVoiceLevel(){
+  if (!speaking || !analyser) { voiceLevel *= 0.7; return; }
+  analyser.getByteTimeDomainData(levelBuf);
+  let sum = 0;
+  for (let i = 0; i < levelBuf.length; i++) { const v = (levelBuf[i]-128)/128; sum += v*v; }
+  const rms = Math.sqrt(sum / levelBuf.length);
+  voiceLevel += (Math.min(1, rms * 4.2) - voiceLevel) * 0.55;
+}
+async function poll(){
+  try {
+    const r = await fetch('/state'); const s = await r.json();
+    if (s.bounce !== lastBounce) { lastBounce = s.bounce; nodVel += 2.4; }
+    if (s.speakId !== lastSpeakId) { lastSpeakId = s.speakId; playVoice(s.speakId); }
+    state = s;
+    if (s.caption && Date.now() < s.captionUntil) {
+      caption.textContent = s.caption; caption.style.opacity = 1;
+    } else caption.style.opacity = 0;
+  } catch(e) {}
+  setTimeout(poll, 120);
+}
+poll();
+
+// blink: fade the closed-eye patch in and out
+let nextBlink = performance.now() + 1800, blinkStart = -1;
+function blinkAmount(now){
+  if (blinkStart < 0 && now >= nextBlink) blinkStart = now;
+  if (blinkStart >= 0) {
+    const e = now - blinkStart;
+    if (e < 80)  return e/80;
+    if (e < 160) return 1;
+    if (e < 340) return 1 - (e-160)/180;
+    blinkStart = -1; nextBlink = now + 2400 + Math.random()*3000;
+    return 0;
+  }
+  return 0;
+}
+
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = now / 1000;
+
+  nodVel += (-nod * 90 - nodVel * 9) * dt; nod += nodVel * dt;
+  const breath = Math.sin(t * 1.6) * 0.0035;
+  const sway = Math.sin(t * 0.5) * 0.55 + Math.sin(t*0.21+1.7) * 0.25;
+  const tilt = sway + state.tilt + nod;
+  const driftX = Math.sin(t * 0.37 + 0.6) * 4;
+  const driftY = Math.sin(t * 1.6 + 0.4) * 2.5;
+
+  const [cw, ch] = META.canvas;
+  const scale = Math.min(W / cw, H / ch) * 1.04;
+  const ox = (W - cw * scale) / 2, oy = (H - ch * scale) / 2 + ch * scale * 0.015;
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.translate(ox, oy); ctx.scale(scale, scale);
+  // whole-character gentle motion around bottom-center pivot
+  ctx.translate(cw/2 + driftX, ch + driftY);
+  ctx.rotate(tilt * Math.PI / 180);
+  ctx.scale(1, 1 + breath);
+  ctx.translate(-cw/2, -ch);
+
+  ctx.drawImage(imgs.character, 0, 0);
+
+  // mouth patches by openness (voice amplitude while speaking)
+  updateVoiceLevel();
+  const mo = speaking ? voiceLevel : state.mouthOpen;
+  const aSmall = Math.max(0, Math.min(1, (mo - 0.08) / 0.3)) * (1 - Math.max(0, Math.min(1, (mo - 0.55) / 0.3)));
+  const aOpen  = Math.max(0, Math.min(1, (mo - 0.5) / 0.3));
+  if (aSmall > 0) {
+    ctx.save(); ctx.globalAlpha = aSmall;
+    ctx.drawImage(imgs.patch_mouth_small, META.mouth_small_pos[0], META.mouth_small_pos[1]);
+    ctx.restore();
+  }
+  if (aOpen > 0) {
+    ctx.save(); ctx.globalAlpha = aOpen;
+    ctx.drawImage(imgs.patch_mouth_open, META.mouth_open_pos[0], META.mouth_open_pos[1]);
+    ctx.restore();
+  }
+
+  // blink patch
+  const ba = blinkAmount(now);
+  if (ba > 0) {
+    ctx.save(); ctx.globalAlpha = Math.min(1, ba * 1.7);
+    ctx.drawImage(imgs.patch_eyes_closed, META.eye_pos[0], META.eye_pos[1]);
+    ctx.restore();
+  }
+
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

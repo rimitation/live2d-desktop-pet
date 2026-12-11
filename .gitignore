@@ -1,0 +1,9 @@
+# Your character artwork and generated layers — supply your own, don't commit
+viewer/layers/*.png
+viewer/layers/meta.json
+viewer/voice.wav
+pet/tray.png
+pet/pet.log
+
+node_modules/
+__pycache__/
